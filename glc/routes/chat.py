@@ -290,20 +290,25 @@ async def _resolve_image_urls(messages):
 
     import httpx as _httpx
 
+    from glc.security.ssrf import BlockedURLError, safe_get
+
     async def _fetch_to_data_url(url: str) -> str:
         headers = {
             "User-Agent": "Mozilla/5.0 (compatible; GLCv1/0.1; +image-resolver)",
             "Accept": "image/*,*/*;q=0.8",
         }
-        async with _httpx.AsyncClient(timeout=30, follow_redirects=True, headers=headers) as c:
-            try:
-                r = await c.get(url)
-                r.raise_for_status()
-            except _httpx.HTTPError as e:
-                raise HTTPException(400, f"failed to fetch image url {url!r}: {e}")
-            mt = (r.headers.get("content-type") or "image/png").split(";")[0].strip()
-            b64 = base64.b64encode(r.content).decode()
-            return f"data:{mt};base64,{b64}"
+        # SSRF guard (finding C1): validate the host resolves to a public
+        # address before every hop, and re-validate across redirects.
+        try:
+            r = await safe_get(url, headers=headers)
+            r.raise_for_status()
+        except BlockedURLError as e:
+            raise HTTPException(400, f"image url refused: {e}") from None
+        except _httpx.HTTPError as e:
+            raise HTTPException(400, f"failed to fetch image url {url!r}: {e}") from None
+        mt = (r.headers.get("content-type") or "image/png").split(";")[0].strip()
+        b64 = base64.b64encode(r.content).decode()
+        return f"data:{mt};base64,{b64}"
 
     out = []
     for m in messages:
@@ -605,7 +610,10 @@ async def chat(req: ChatRequest, request: Request):
                 tag += f" → backoff {secs:.0f}s ({reason})"
             all_attempts.append({"provider": name, "reason": tag})
             if explicit_override or not getattr(e, "retryable", True):
-                raise HTTPException(502, f"{name} failed: {e}")
+                # Finding C4: full provider error goes to the server log; the
+                # client gets a generic message with no upstream detail.
+                print(f"[glc.chat] provider {name} error: {e}")
+                raise HTTPException(502, "upstream provider error") from None
             candidates = [c for c in candidates if c != name]
             continue
         except HTTPException:
@@ -630,11 +638,15 @@ async def chat(req: ChatRequest, request: Request):
             )
             all_attempts.append({"provider": name, "reason": f"exception: {str(e)[:120]}"})
             if explicit_override:
-                raise HTTPException(502, f"{name} failed: {e}")
+                print(f"[glc.chat] provider {name} exception: {e}")
+                raise HTTPException(502, "upstream provider error") from None
             candidates = [c for c in candidates if c != name]
             continue
 
-    raise HTTPException(503, f"all providers unavailable. attempts: {all_attempts}. last_error: {last_err}")
+    # Finding C4: don't echo per-provider attempts / last upstream error to the
+    # client. Log server-side; return a generic 503.
+    print(f"[glc.chat] all providers unavailable. attempts={all_attempts} last_error={last_err}")
+    raise HTTPException(503, "all providers unavailable")
 
 
 @router.post("/v1/chat/batch")
