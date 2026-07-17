@@ -2,8 +2,8 @@
 
 Adapters connect over WebSocket and exchange JSON-serialised
 ChannelMessage and ChannelReply envelopes. The connection is gated by
-the installation token presented in the Authorization header (Sec-Websocket
-clients can pass it as a query string fallback, ?token=...).
+the installation token presented in the Authorization header only
+(the ?token= query-string fallback was removed — finding C3).
 
 This endpoint is the contract surface adapters speak to. The gateway
 processes incoming messages through the rate limiter, allowlist,
@@ -18,7 +18,7 @@ import hmac
 import json
 import os
 
-from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from glc.audit import append as audit_append
@@ -33,15 +33,17 @@ router = APIRouter()
 
 
 @router.websocket("/v1/channels/{name}")
-async def channel_ws(websocket: WebSocket, name: str, token: str | None = Query(default=None)):
+async def channel_ws(websocket: WebSocket, name: str):
+    # Finding C3: the install token must arrive in the Authorization header
+    # only. The old ?token= query-string fallback leaked the credential into
+    # access logs, proxy logs, and browser history. Header-only, and compared
+    # in constant time.
     header_auth = websocket.headers.get("authorization") or websocket.headers.get("Authorization")
-    presented = None
+    presented = ""
     if header_auth and header_auth.startswith("Bearer "):
         presented = header_auth.removeprefix("Bearer ").strip()
-    elif token:
-        presented = token
     expected = get_or_create_install_token()
-    if presented != expected:
+    if not presented or not hmac.compare_digest(presented, expected):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
@@ -65,6 +67,23 @@ async def channel_ws(websocket: WebSocket, name: str, token: str | None = Query(
             except Exception as e:
                 await websocket.send_text(json.dumps({"error": f"invalid envelope: {e}"}))
                 continue
+
+            # Finding C2 / leak 9: bind the envelope to the socket. An adapter
+            # connected to /v1/channels/<name> may only speak as <name>. A
+            # mismatch is a cross-channel spoof: record it and close the socket.
+            if env.channel != name:
+                audit_append(
+                    channel=name,
+                    channel_user_id=env.channel_user_id,
+                    trust_level=env.trust_level,
+                    event_type="channel_mismatch",
+                    result={"declared_channel": env.channel, "socket_channel": name},
+                )
+                await websocket.send_text(
+                    json.dumps({"error": f"channel mismatch: envelope declared '{env.channel}' on '{name}' socket"})
+                )
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
 
             ok, why = allowed(
                 env.channel,
