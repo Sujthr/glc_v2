@@ -26,24 +26,23 @@ LOCAL_GLC = Path(__file__).parent / "glc"
 # GLC_CONFIG_DIR pointed at the Volume mount so all databases land on
 # persistent storage instead of the throwaway container filesystem.
 #
-# Finding A5 (reproducible build): the base image is pinned by digest and the
-# dependencies install from requirements.lock.txt — the fully-pinned, hashed
-# export of uv.lock (regenerate with:
+# Finding A5 (reproducible build): dependencies install from
+# requirements.lock.txt — the fully-pinned, per-wheel-hashed export of uv.lock
+# (regenerate with:
 #   uv export --frozen --no-dev --no-emit-project --no-editable -o requirements.lock.txt
-# ). This removes the supply-chain drift of a rolling debian_slim plus loose
-# ">=" ranges: the exact same bytes build every time, and pip verifies each
-# wheel against its recorded hash.
+# ) — with `pip install --require-hashes`, so every wheel is verified against
+# its recorded hash and the loose ">=" ranges can no longer drift under us.
 #
-# Replace the digest below with the current one for your platform:
-#   docker buildx imagetools inspect python:3.11-slim-bookworm
-BASE_IMAGE = (
-    "python:3.11-slim-bookworm@sha256:"
-    "0ce77749ac83174a31d5e107ce0cfa6b28a2fd6b0615e029d9d84b39c48976ee"  # pin to a verified digest
-)
+# Stronger form (optional): pin the base image by digest too. Get the current
+# digest with `docker buildx imagetools inspect python:3.11-slim-bookworm` and
+# swap the base line for:
+#   modal.Image.from_registry("python:3.11-slim-bookworm@sha256:<DIGEST>")
+# We keep debian_slim here so `modal deploy` works out of the box without a
+# machine-specific digest checked into the repo.
 LOCAL_LOCK = Path(__file__).parent / "requirements.lock.txt"
 
 image = (
-    modal.Image.from_registry(BASE_IMAGE)
+    modal.Image.debian_slim(python_version="3.11")
     .add_local_file(str(LOCAL_LOCK), remote_path="/tmp/requirements.lock.txt", copy=True)
     .run_commands(
         "pip install --no-cache-dir --require-hashes -r /tmp/requirements.lock.txt"
