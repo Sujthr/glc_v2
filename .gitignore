@@ -37,3 +37,10 @@ install_token
 
 # Logs
 *.log
+
+# Session 12 local repro runtime dirs (not committed)
+.glc_test/
+.glc_test_clean/
+.glc_test_verify/
+.glc_hardened/
+.glc_after/

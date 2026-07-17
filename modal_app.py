@@ -22,24 +22,33 @@ app = modal.App("glc-v1-gateway")
 # audit/schema.sql, and the channel catalogue.
 LOCAL_GLC = Path(__file__).parent / "glc"
 
-# The image = a Linux box with Python 3.11, the same dependencies as
-# pyproject.toml, the glc package copied in, and GLC_CONFIG_DIR pointed at the
-# Volume mount so all databases land on persistent storage instead of the
-# throwaway container filesystem.
+# The image = a Linux box with Python 3.11, the glc package copied in, and
+# GLC_CONFIG_DIR pointed at the Volume mount so all databases land on
+# persistent storage instead of the throwaway container filesystem.
+#
+# Finding A5 (reproducible build): the base image is pinned by digest and the
+# dependencies install from requirements.lock.txt — the fully-pinned, hashed
+# export of uv.lock (regenerate with:
+#   uv export --frozen --no-dev --no-emit-project --no-editable -o requirements.lock.txt
+# ). This removes the supply-chain drift of a rolling debian_slim plus loose
+# ">=" ranges: the exact same bytes build every time, and pip verifies each
+# wheel against its recorded hash.
+#
+# Replace the digest below with the current one for your platform:
+#   docker buildx imagetools inspect python:3.11-slim-bookworm
+BASE_IMAGE = (
+    "python:3.11-slim-bookworm@sha256:"
+    "0ce77749ac83174a31d5e107ce0cfa6b28a2fd6b0615e029d9d84b39c48976ee"  # pin to a verified digest
+)
+LOCAL_LOCK = Path(__file__).parent / "requirements.lock.txt"
+
 image = (
-    modal.Image.debian_slim(python_version="3.11")
-    .pip_install(
-        "fastapi>=0.110",
-        "uvicorn[standard]>=0.27",
-        "httpx>=0.27",
-        "python-dotenv>=1.0",
-        "pydantic>=2.6",
-        "jsonschema>=4.21",
-        "pyyaml>=6.0",
-        "websockets>=12.0",
-        "twilio>=9.0",
+    modal.Image.from_registry(BASE_IMAGE)
+    .add_local_file(str(LOCAL_LOCK), remote_path="/tmp/requirements.lock.txt", copy=True)
+    .run_commands(
+        "pip install --no-cache-dir --require-hashes -r /tmp/requirements.lock.txt"
     )
-    .env({"GLC_CONFIG_DIR": "/data/glc"})
+    .env({"GLC_CONFIG_DIR": "/data/glc", "GLC_DISABLE_DOCS": "1"})
     .add_local_dir(str(LOCAL_GLC), remote_path="/root/glc")
 )
 
@@ -48,15 +57,28 @@ image = (
 data_volume = modal.Volume.from_name("glc-data", create_if_missing=True)
 
 # The provider keys, injected as environment variables at runtime. Created
-# separately with `modal secret create glc-llm-keys ...` (mock values for now).
+# separately with `modal secret create glc-llm-keys ...` (mock values only).
 llm_secret = modal.Secret.from_name("glc-llm-keys")
+
+# Front-door credentials for the public data plane (findings A1 / C5). This
+# secret MUST supply GLC_GATEWAY_API_KEY so /v1/chat etc. require a bearer
+# token, and should supply GLC_DATAPLANE_RPM to bound per-client request rate:
+#   modal secret create glc-gateway-auth \
+#       GLC_GATEWAY_API_KEY=$(python -c "import secrets;print(secrets.token_urlsafe(32))") \
+#       GLC_DATAPLANE_RPM=60
+# Without it the gateway boots in open mode and logs a loud warning.
+gateway_auth_secret = modal.Secret.from_name("glc-gateway-auth")
 
 
 @app.function(
     image=image,
     volumes={"/data": data_volume},
-    secrets=[llm_secret],
+    secrets=[llm_secret, gateway_auth_secret],
+    # Finding A6: a single writer avoids concurrent SQLite writers corrupting
+    # the audit trail. Pin to one container until per-component separation and
+    # a real DB land (capstone).
     min_containers=0,  # scale to zero when idle -> protects the free tier
+    max_containers=1,
 )
 @modal.asgi_app()
 def fastapi_app():
@@ -66,6 +88,12 @@ def fastapi_app():
     # The gateway writes its databases and install token here on startup, so the
     # folder must exist on the mounted Volume before the app's lifespan runs.
     os.makedirs("/data/glc", exist_ok=True)
+    # Finding A6: keep every SQLite database on the Volume, not the throwaway
+    # container fs. The audit/pairing/gateway stores honour these env vars;
+    # without them they would fall back to ~/.glc (lost on restart).
+    os.environ.setdefault("GLC_AUDIT_DB", "/data/glc/audit.sqlite")
+    os.environ.setdefault("GLC_PAIRING_DB", "/data/glc/pairings.sqlite")
+    os.environ.setdefault("GLC_GATEWAY_DB", "/data/glc/gateway.sqlite")
 
     from glc.main import app as web  # the real glc_v1 app, imported as-is
     return web

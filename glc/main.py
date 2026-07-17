@@ -73,11 +73,35 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="GLC v1 — Gateway for LLMs and Channels", lifespan=lifespan)
+from fastapi import Depends  # noqa: E402
 
-app.include_router(chat_route.router)
-app.include_router(transcribe_route.router)
-app.include_router(speak_route.router)
+from glc.security.gateway_auth import auth_enabled, require_gateway_auth  # noqa: E402
+
+# Finding A2: disable the interactive schema explorer in production. Tests and
+# local dev leave GLC_DISABLE_DOCS unset, so /docs and /openapi.json remain.
+_docs_off = os.getenv("GLC_DISABLE_DOCS") == "1"
+app = FastAPI(
+    title="GLC v1 — Gateway for LLMs and Channels",
+    lifespan=lifespan,
+    docs_url=None if _docs_off else "/docs",
+    redoc_url=None if _docs_off else "/redoc",
+    openapi_url=None if _docs_off else "/openapi.json",
+)
+
+if not auth_enabled():
+    print(
+        "[glc] WARNING: GLC_GATEWAY_API_KEY is not set — the data plane is "
+        "UNAUTHENTICATED (open mode). Set it (and GLC_DATAPLANE_RPM) before "
+        "exposing this gateway on a public URL. See FINDINGS.md A1/A2/C5."
+    )
+
+# Findings A1/A2/C5: gate the data plane and the info endpoints behind the
+# front-door dependency (auth + rate limit, enforced when configured). The
+# control plane keeps its own install-token auth; the channel WS keeps its own.
+_data_plane_dep = [Depends(require_gateway_auth)]
+app.include_router(chat_route.router, dependencies=_data_plane_dep)
+app.include_router(transcribe_route.router, dependencies=_data_plane_dep)
+app.include_router(speak_route.router, dependencies=_data_plane_dep)
 app.include_router(control_route.router)
 app.include_router(channels_route.router)
 
