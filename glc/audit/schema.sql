@@ -12,7 +12,12 @@ CREATE TABLE IF NOT EXISTS audit_log (
     tool            TEXT,
     policy_verdict  TEXT,
     params_json     TEXT,
-    result_json     TEXT
+    result_json     TEXT,
+    -- Finding leak 2: tamper-evidence. Each row hashes the previous row's
+    -- hash together with its own fields, forming a chain. A DELETE, UPDATE,
+    -- or reordering breaks the chain and is caught by verify_chain().
+    prev_hash       TEXT,
+    row_hash        TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts DESC);

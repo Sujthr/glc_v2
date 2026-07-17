@@ -11,6 +11,7 @@ Each append commits immediately so writes survive a hard kill.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -18,6 +19,16 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+# Genesis hash — the prev_hash of the very first row.
+_GENESIS = "0" * 64
+
+
+def _row_hash(prev_hash: str, fields: tuple) -> str:
+    h = hashlib.sha256()
+    h.update(prev_hash.encode())
+    h.update(json.dumps(fields, default=str, sort_keys=True).encode())
+    return h.hexdigest()
 
 DEFAULT_DIR = Path(os.path.expanduser("~/.glc"))
 
@@ -77,25 +88,34 @@ class AuditStore:
         params: Any = None,
         result: Any = None,
     ) -> int:
+        ts = time.time()
+        pj, rj = _jsonify(params), _jsonify(result)
         with _conn() as c:
-            cur = c.execute(
-                """INSERT INTO audit_log
-                   (ts, session_id, channel, channel_user_id, trust_level,
-                    event_type, tool, policy_verdict, params_json, result_json)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    time.time(),
-                    session_id,
-                    channel,
-                    channel_user_id,
-                    trust_level,
-                    event_type,
-                    tool,
-                    policy_verdict,
-                    _jsonify(params),
-                    _jsonify(result),
-                ),
-            )
+            # Chain each row to the previous one (finding leak 2). Serialised by
+            # a BEGIN IMMEDIATE so concurrent appends can't race the tip hash.
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                prev = c.execute(
+                    "SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                prev_hash = (prev["row_hash"] if prev and prev["row_hash"] else None) or _GENESIS
+                fields = (
+                    ts, session_id, channel, channel_user_id, trust_level,
+                    event_type, tool, policy_verdict, pj, rj,
+                )
+                rh = _row_hash(prev_hash, fields)
+                cur = c.execute(
+                    """INSERT INTO audit_log
+                       (ts, session_id, channel, channel_user_id, trust_level,
+                        event_type, tool, policy_verdict, params_json, result_json,
+                        prev_hash, row_hash)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (*fields, prev_hash, rh),
+                )
+                c.execute("COMMIT")
+            except Exception:
+                c.execute("ROLLBACK")
+                raise
             return int(cur.lastrowid or 0)
 
 
@@ -129,6 +149,34 @@ def query(limit: int = 100, session_id: str | None = None, channel: str | None =
     args.append(limit)
     with _conn() as c:
         return [dict(r) for r in c.execute(q, args).fetchall()]
+
+
+def verify_chain() -> tuple[bool, str]:
+    """Walk the audit log and verify the hash chain (finding leak 2).
+
+    Returns (ok, detail). Any DELETE, UPDATE, or reorder breaks continuity:
+    a recomputed row_hash won't match, or a prev_hash won't point at the
+    prior row. This makes tampering *detectable* even though filesystem
+    write access still exists until component separation lands (capstone)."""
+    with _conn() as c:
+        rows = c.execute(
+            """SELECT id, ts, session_id, channel, channel_user_id, trust_level,
+                      event_type, tool, policy_verdict, params_json, result_json,
+                      prev_hash, row_hash
+               FROM audit_log ORDER BY id ASC"""
+        ).fetchall()
+    expected_prev = _GENESIS
+    for r in rows:
+        if (r["prev_hash"] or _GENESIS) != expected_prev:
+            return False, f"row id={r['id']}: prev_hash break (log truncated or reordered)"
+        fields = (
+            r["ts"], r["session_id"], r["channel"], r["channel_user_id"], r["trust_level"],
+            r["event_type"], r["tool"], r["policy_verdict"], r["params_json"], r["result_json"],
+        )
+        if _row_hash(expected_prev, fields) != r["row_hash"]:
+            return False, f"row id={r['id']}: row_hash mismatch (row was edited)"
+        expected_prev = r["row_hash"]
+    return True, f"chain intact across {len(rows)} rows"
 
 
 def schema_version() -> int:
