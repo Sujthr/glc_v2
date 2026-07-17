@@ -18,6 +18,10 @@ def _isolated_glc_state(monkeypatch, tmp_path):
     monkeypatch.setenv("GLC_AUDIT_DB", str(tmp_path / "audit.sqlite"))
     monkeypatch.setenv("GLC_PAIRING_DB", str(tmp_path / "pairings.sqlite"))
     monkeypatch.setenv("GLC_GATEWAY_DB", str(tmp_path / "gateway.sqlite"))
+    # The test harness bootstraps owner identities via force_pair_owner(),
+    # i.e. it plays the installer role. Production leaves this unset so
+    # co-resident adapter code cannot self-escalate (finding leak 3).
+    monkeypatch.setenv("GLC_ALLOW_FORCE_PAIR", "1")
 
     # Reset singletons that cache config-dir at first access.
     import glc.config as _cfg

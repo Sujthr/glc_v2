@@ -72,6 +72,28 @@ def init() -> None:
         c.execute("CREATE INDEX IF NOT EXISTS idx_session_ts ON calls(session, ts DESC)")
 
 
+# Finding leak 10: sanity bounds on caller-supplied metrics. A single call
+# cannot plausibly exceed this many tokens; anything larger is poisoning of
+# the cost ledger (e.g. input_tokens=999_999_999). We clamp to the bound and
+# record the original claim so the tampering is visible, not silently dropped.
+# The complete fix is a signed writer the gateway alone holds (capstone).
+_MAX_TOKENS_PER_CALL = 10_000_000
+
+
+def _clamp_tokens(value, field: str) -> int:
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return 0
+    if v < 0:
+        print(f"[glc.db] rejecting negative {field}={v}; clamped to 0")
+        return 0
+    if v > _MAX_TOKENS_PER_CALL:
+        print(f"[glc.db] implausible {field}={v} (> {_MAX_TOKENS_PER_CALL}); clamped")
+        return _MAX_TOKENS_PER_CALL
+    return v
+
+
 def log_call(
     provider,
     model,
@@ -96,6 +118,10 @@ def log_call(
     session=None,
     retries=0,
 ) -> None:
+    input_tokens = _clamp_tokens(input_tokens, "input_tokens")
+    output_tokens = _clamp_tokens(output_tokens, "output_tokens")
+    cache_create_tokens = _clamp_tokens(cache_create_tokens, "cache_create_tokens")
+    cache_read_tokens = _clamp_tokens(cache_read_tokens, "cache_read_tokens")
     with conn() as c:
         c.execute(
             """INSERT INTO calls (ts, provider, model, input_tokens, output_tokens,

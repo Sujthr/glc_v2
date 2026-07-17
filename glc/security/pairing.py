@@ -189,7 +189,20 @@ class PairingStore:
     ) -> PairingRecord:
         """Out-of-band pairing for the installation owner. Used by the
         installer to bootstrap the first owner identity. Not exposed
-        through HTTP."""
+        through HTTP.
+
+        Finding leak 3: in glc_v1 every adapter shares this process, so any
+        in-process code could call this and grant itself owner trust. Until
+        components are separated (capstone), we require an explicit installer
+        capability — the env flag GLC_ALLOW_FORCE_PAIR=1, which the installer
+        sets out-of-band and the running gateway never sets. This does not
+        make the call unreachable to co-resident code, but it removes the
+        trivial one-liner and makes any use auditable/deliberate."""
+        if os.getenv("GLC_ALLOW_FORCE_PAIR") != "1":
+            raise PermissionError(
+                "force_pair_owner is installer-only; set GLC_ALLOW_FORCE_PAIR=1 "
+                "out-of-band to bootstrap the first owner (finding leak 3)"
+            )
         paired_at = time.time()
         with _conn() as c:
             c.execute(
